@@ -1,5 +1,5 @@
 name: Push
-run-name: ${{ github.ref_name }} push run
+# No run-name: GitHub titles each run with the pushed commit's summary line.
 on:
   push:
     branches:
