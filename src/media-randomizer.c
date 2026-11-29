@@ -15,8 +15,13 @@
  *  - Stop on scene change (default on): stop the clip on any scene switch,
  *    even if the new scene also contains this source.
  *
+ * Media controls: OBS's play/pause, stop, next, previous and restart buttons,
+ * the seek bar, and obs-websocket media actions all work on the current file.
+ * Next/previous skip between files, pause also holds the loop delay.
+ *
  * Threading model:
- *  - Hotkeys/buttons/frontend events only set atomic flags.
+ *  - Hotkeys, buttons, media controls and frontend events only set atomic
+ *    flags (media queries read the current file directly).
  *  - The folder scan and media source creation run on a background worker,
  *    so disk access never stalls OBS's render thread.
  *  - video_tick (graphics thread) installs the loaded clip and unloads it
@@ -94,6 +99,12 @@
 #define START_TIMEOUT_NS (10ULL * 1000000000ULL) /* give up if a clip never starts */
 #define MIN_CLIP_AGE_NS (500ULL * 1000000ULL)    /* ignore state checks right after start */
 
+/* pause_action values (media controls and the pause hotkey) */
+#define PAUSE_NONE 0
+#define PAUSE_ON 1
+#define PAUSE_OFF 2
+#define PAUSE_TOGGLE 3
+
 static const char *video_exts[] = {".mp4", ".mkv", ".mov",  ".webm", ".avi",  ".flv", ".m4v",
 				   ".ts",  ".mts", ".m2ts", ".mpg",  ".mpeg", ".wmv", ".gif"};
 
@@ -116,7 +127,9 @@ struct media_randomizer {
 	obs_source_t *child;         /* protected by mutex */
 	obs_source_t *pending_child; /* loaded by worker, protected by mutex */
 	char *pending_path;          /* protected by mutex */
-	char *last_file;             /* protected by mutex */
+	char *last_file;             /* file playing now (or last played), protected by mutex */
+	char *prev_file;             /* file played before last_file, protected by mutex */
+	char *forced_path;           /* next load plays this file instead of a random one, protected by mutex */
 	struct file_list played;     /* clips played this loop round, protected by mutex */
 	char *folder;                /* protected by mutex */
 	bool recursive;
@@ -167,7 +180,10 @@ struct media_randomizer {
 	size_t gain_buf_len; /* in floats */
 	bool looping;        /* a loop session is running */
 	int loop_failures;
-	uint64_t next_load_ns; /* loop delay: when to load the next file, 0 = none */
+	uint64_t next_load_ns;  /* loop delay: when to load the next file, 0 = none */
+	uint64_t delay_left_ns; /* loop delay time left while paused */
+	volatile bool waiting;  /* a loop delay is running (readable from any thread) */
+	volatile bool paused;   /* set by tick, readable from any thread */
 	long seen_scene_gen;
 
 	/* random number state, only used by this source's worker thread */
@@ -191,9 +207,16 @@ struct media_randomizer {
 	volatile bool play_requested;
 	volatile bool stop_requested;
 	volatile bool autostart_requested;
+	volatile bool next_requested;
+	volatile bool prev_requested;
+	volatile bool restart_requested;
+	volatile long pause_action; /* PAUSE_* */
 
 	obs_hotkey_id play_hotkey;
 	obs_hotkey_id stop_hotkey;
+	obs_hotkey_id pause_hotkey;
+	obs_hotkey_id next_hotkey;
+	obs_hotkey_id prev_hotkey;
 };
 
 /* ------------------------------------------------------------------------- */
@@ -586,7 +609,13 @@ static void load_task(void *param)
 	long gen = rc->load_gen;
 	bool shuffle = rc->load_shuffle;
 
-	char *path = pick_random_file(rc, shuffle);
+	/* "previous" asks for a specific file, otherwise pick a random one */
+	pthread_mutex_lock(&rc->mutex);
+	char *path = rc->forced_path;
+	rc->forced_path = NULL;
+	pthread_mutex_unlock(&rc->mutex);
+	if (!path)
+		path = pick_random_file(rc, shuffle);
 	obs_source_t *child = NULL;
 
 	if (path) {
@@ -643,13 +672,31 @@ static void cancel_loads(struct media_randomizer *rc)
 	rc->gen++;
 	obs_source_t *child = rc->pending_child;
 	char *path = rc->pending_path;
+	char *forced = rc->forced_path;
 	rc->pending_child = NULL;
 	rc->pending_path = NULL;
+	rc->forced_path = NULL;
 	pthread_mutex_unlock(&rc->mutex);
 	os_atomic_set_bool(&rc->pending_ready, false);
 
 	obs_source_release(child);
 	bfree(path);
+	bfree(forced);
+}
+
+/* Writes "<what> '<current file>'<extra>" to the log. */
+static void log_clip_end(struct media_randomizer *rc, int level, const char *what, const char *extra)
+{
+	pthread_mutex_lock(&rc->mutex);
+	blog(level, "[Media Randomizer] %s '%s'%s", what, rc->last_file ? rc->last_file : "", extra ? extra : "");
+	pthread_mutex_unlock(&rc->mutex);
+}
+
+/* Graphics thread: start or clear the loop delay timer. */
+static void set_next_load(struct media_randomizer *rc, uint64_t ns)
+{
+	rc->next_load_ns = ns;
+	os_atomic_set_bool(&rc->waiting, ns != 0);
 }
 
 /* Graphics thread: swap in the clip the worker loaded. */
@@ -667,12 +714,16 @@ static void install_pending(struct media_randomizer *rc)
 		return;
 	}
 
+	if (os_atomic_load_bool(&rc->has_clip))
+		log_clip_end(rc, LOG_INFO, "Skipped", NULL);
 	stop_clip(rc);
+	os_atomic_set_bool(&rc->paused, false);
 
 	blog(LOG_INFO, "[Media Randomizer] Playing '%s'", path);
 
 	pthread_mutex_lock(&rc->mutex);
-	bfree(rc->last_file);
+	bfree(rc->prev_file);
+	rc->prev_file = rc->last_file;
 	rc->last_file = path;
 	rc->child = child;
 	pthread_mutex_unlock(&rc->mutex);
@@ -695,6 +746,7 @@ static void install_pending(struct media_randomizer *rc)
 	obs_source_add_audio_capture_callback(child, forward_audio, rc);
 	obs_source_add_active_child(rc->source, child);
 	os_atomic_set_bool(&rc->has_clip, true);
+	obs_source_media_started(rc->source);
 }
 
 static bool clip_finished(struct media_randomizer *rc, obs_source_t *child)
@@ -711,8 +763,9 @@ static bool clip_finished(struct media_randomizer *rc, obs_source_t *child)
 	case OBS_MEDIA_STATE_ERROR:
 		return age >= MIN_CLIP_AGE_NS;
 	default:
-		/* never managed to start (bad/unreadable file) */
-		return age > START_TIMEOUT_NS;
+		/* opening/buffering: give up only if the file never started
+		 * (bad/unreadable file), not while it restarts or seeks */
+		return !rc->clip_played && age > START_TIMEOUT_NS;
 	}
 }
 
@@ -762,7 +815,7 @@ static void free_fade_texture(struct media_randomizer *rc)
 /* Graphics thread: queue a background load unless one is already running. */
 static void queue_load(struct media_randomizer *rc)
 {
-	rc->next_load_ns = 0;
+	set_next_load(rc, 0);
 	if (!rc->loader || os_atomic_set_bool(&rc->loading, true))
 		return;
 
@@ -775,21 +828,22 @@ static void queue_load(struct media_randomizer *rc)
 		os_atomic_set_bool(&rc->loading, false);
 }
 
-/* Graphics thread: handle a play request (hotkey, button or auto-start).
- * Auto-start never interrupts a clip that is already playing. */
-static void start_playing(struct media_randomizer *rc, bool from_autostart)
+/* Never start a clip nobody can see. Otherwise a hotkey shared by several
+ * sources starts clips in scenes that aren't on screen, and those clips
+ * appear mid-transition when switching to that scene. */
+static bool check_visible(struct media_randomizer *rc)
 {
-	/* Never start a clip nobody can see. Otherwise a hotkey shared by
-	 * several sources starts clips in scenes that aren't on screen, and
-	 * those clips appear mid-transition when switching to that scene. */
-	if (!obs_source_showing(rc->source)) {
-		blog(LOG_INFO, "[Media Randomizer] '%s' is not visible, ignoring play request",
-		     obs_source_get_name(rc->source));
-		return;
-	}
+	if (obs_source_showing(rc->source))
+		return true;
+	blog(LOG_INFO, "[Media Randomizer] '%s' is not visible, ignoring play request",
+	     obs_source_get_name(rc->source));
+	return false;
+}
 
+/* Starts a loop session if loop mode is on and none is running. */
+static void begin_loop(struct media_randomizer *rc)
+{
 	pthread_mutex_lock(&rc->mutex);
-	bool interrupt = rc->interrupt && !from_autostart;
 	bool loop = rc->loop;
 	if (loop && !rc->looping && rc->repeat_mode != REPEAT_SHUFFLE)
 		file_list_free(&rc->played); /* new loop session: fresh round */
@@ -799,6 +853,20 @@ static void start_playing(struct media_randomizer *rc, bool from_autostart)
 		rc->looping = true;
 		rc->loop_failures = 0;
 	}
+}
+
+/* Graphics thread: handle a play request (hotkey, button or auto-start).
+ * no_interrupt: never replace a file that is already playing. */
+static void start_playing(struct media_randomizer *rc, bool no_interrupt)
+{
+	if (!check_visible(rc))
+		return;
+
+	pthread_mutex_lock(&rc->mutex);
+	bool interrupt = rc->interrupt && !no_interrupt;
+	pthread_mutex_unlock(&rc->mutex);
+
+	begin_loop(rc);
 
 	if (!os_atomic_load_bool(&rc->has_clip) || interrupt)
 		queue_load(rc);
@@ -806,10 +874,112 @@ static void start_playing(struct media_randomizer *rc, bool from_autostart)
 
 static void stop_playing(struct media_randomizer *rc)
 {
+	if (os_atomic_load_bool(&rc->has_clip))
+		log_clip_end(rc, LOG_INFO, "Stopped", NULL);
 	rc->looping = false;
-	rc->next_load_ns = 0;
+	set_next_load(rc, 0);
+	os_atomic_set_bool(&rc->paused, false);
 	cancel_loads(rc);
 	stop_clip(rc);
+}
+
+/* Nothing is playing, loading or waiting for the next looped file. */
+static bool is_idle(struct media_randomizer *rc)
+{
+	return !os_atomic_load_bool(&rc->has_clip) && !os_atomic_load_bool(&rc->loading) &&
+	       !os_atomic_load_bool(&rc->pending_ready) && !rc->next_load_ns;
+}
+
+/* Graphics thread: restart the current file from the beginning, or play a
+ * random one if nothing is playing. */
+static void restart_playing(struct media_randomizer *rc)
+{
+	obs_source_t *child = get_child_ref(rc);
+	if (!child) {
+		if (is_idle(rc))
+			start_playing(rc, true);
+		return;
+	}
+
+	obs_source_media_restart(child);
+	obs_source_release(child);
+	rc->clip_start_ns = os_gettime_ns(); /* ignore the brief stop while it reopens */
+	os_atomic_set_bool(&rc->paused, false);
+	log_clip_end(rc, LOG_INFO, "Restarted", NULL);
+}
+
+/* Graphics thread: skip to another file. previous: play the file that was
+ * playing before this one again, if there is one. Also starts playback
+ * (and a loop session, in loop mode) when nothing is playing. */
+static void play_next(struct media_randomizer *rc, bool previous)
+{
+	if (!check_visible(rc))
+		return;
+	/* a new file is already on its way */
+	if (os_atomic_load_bool(&rc->loading) || os_atomic_load_bool(&rc->pending_ready))
+		return;
+
+	if (previous) {
+		/* while a file plays, "previous" is the one before it; between
+		 * files (loop delay, stopped) it is the one that just finished */
+		bool playing = os_atomic_load_bool(&rc->has_clip);
+		pthread_mutex_lock(&rc->mutex);
+		const char *src = playing ? rc->prev_file : rc->last_file;
+		char *prev = src ? bstrdup(src) : NULL;
+		pthread_mutex_unlock(&rc->mutex);
+
+		if (!prev) {
+			/* nothing before this file: start it over instead */
+			restart_playing(rc);
+			return;
+		}
+
+		pthread_mutex_lock(&rc->mutex);
+		bfree(rc->forced_path);
+		rc->forced_path = prev;
+		pthread_mutex_unlock(&rc->mutex);
+	}
+
+	begin_loop(rc);
+	queue_load(rc);
+}
+
+/* Graphics thread: pause or resume the current file, or the loop delay. */
+static void set_paused(struct media_randomizer *rc, bool pause)
+{
+	obs_source_t *child = get_child_ref(rc);
+	if (child) {
+		obs_source_media_play_pause(child, pause);
+		obs_source_release(child);
+		log_clip_end(rc, LOG_INFO, pause ? "Paused" : "Resumed", NULL);
+	} else if (rc->next_load_ns) {
+		/* hold the loop delay where it is */
+		uint64_t now = os_gettime_ns();
+		if (pause)
+			rc->delay_left_ns = rc->next_load_ns > now ? rc->next_load_ns - now : 0;
+		else
+			set_next_load(rc, now + rc->delay_left_ns);
+		blog(LOG_INFO, "[Media Randomizer] %s the delay before the next file", pause ? "Paused" : "Resumed");
+	} else {
+		return; /* loading: nothing to pause yet */
+	}
+	os_atomic_set_bool(&rc->paused, pause);
+}
+
+/* Graphics thread: handle a pause, resume or toggle request. Resuming
+ * (or toggling) while nothing is playing starts a file. */
+static void handle_pause_action(struct media_randomizer *rc, long action)
+{
+	if (is_idle(rc)) {
+		if (action != PAUSE_ON)
+			start_playing(rc, true);
+		return;
+	}
+
+	bool paused = os_atomic_load_bool(&rc->paused);
+	bool want = action == PAUSE_ON ? true : action == PAUSE_OFF ? false : !paused;
+	if (want != paused)
+		set_paused(rc, want);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -853,6 +1023,122 @@ static void stop_hotkey_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, b
 	struct media_randomizer *rc = data;
 	if (pressed)
 		os_atomic_set_bool(&rc->stop_requested, true);
+}
+
+static void pause_hotkey_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	struct media_randomizer *rc = data;
+	if (pressed)
+		os_atomic_set_long(&rc->pause_action, PAUSE_TOGGLE);
+}
+
+static void next_hotkey_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	struct media_randomizer *rc = data;
+	if (pressed)
+		os_atomic_set_bool(&rc->next_requested, true);
+}
+
+static void prev_hotkey_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
+{
+	UNUSED_PARAMETER(id);
+	UNUSED_PARAMETER(hotkey);
+	struct media_randomizer *rc = data;
+	if (pressed)
+		os_atomic_set_bool(&rc->prev_requested, true);
+}
+
+/* ------------------------------------------------------------------------- */
+/* Media controls (OBS's play/pause/stop/next/previous buttons, seek bar,     */
+/* obs-websocket media actions). These may be called from any thread:         */
+/* actions only set flags for tick, queries read the current file directly.   */
+
+static void rc_media_play_pause(void *data, bool pause)
+{
+	struct media_randomizer *rc = data;
+	os_atomic_set_long(&rc->pause_action, pause ? PAUSE_ON : PAUSE_OFF);
+}
+
+static void rc_media_restart(void *data)
+{
+	struct media_randomizer *rc = data;
+	os_atomic_set_bool(&rc->restart_requested, true);
+}
+
+static void rc_media_stop(void *data)
+{
+	struct media_randomizer *rc = data;
+	os_atomic_set_bool(&rc->stop_requested, true);
+}
+
+static void rc_media_next(void *data)
+{
+	struct media_randomizer *rc = data;
+	os_atomic_set_bool(&rc->next_requested, true);
+}
+
+static void rc_media_previous(void *data)
+{
+	struct media_randomizer *rc = data;
+	os_atomic_set_bool(&rc->prev_requested, true);
+}
+
+static int64_t rc_media_get_duration(void *data)
+{
+	struct media_randomizer *rc = data;
+	obs_source_t *child = get_child_ref(rc);
+	if (!child)
+		return 0;
+	int64_t dur = obs_source_media_get_duration(child);
+	obs_source_release(child);
+	return dur;
+}
+
+static int64_t rc_media_get_time(void *data)
+{
+	struct media_randomizer *rc = data;
+	obs_source_t *child = get_child_ref(rc);
+	if (!child)
+		return 0;
+	int64_t t = obs_source_media_get_time(child);
+	obs_source_release(child);
+	return t;
+}
+
+static void rc_media_set_time(void *data, int64_t ms)
+{
+	struct media_randomizer *rc = data;
+	obs_source_t *child = get_child_ref(rc);
+	if (child) {
+		obs_source_media_set_time(child, ms);
+		obs_source_release(child);
+	}
+}
+
+static enum obs_media_state rc_media_get_state(void *data)
+{
+	struct media_randomizer *rc = data;
+	bool paused = os_atomic_load_bool(&rc->paused);
+
+	obs_source_t *child = get_child_ref(rc);
+	if (child) {
+		enum obs_media_state state = obs_source_media_get_state(child);
+		obs_source_release(child);
+		if (paused)
+			return OBS_MEDIA_STATE_PAUSED;
+		return state == OBS_MEDIA_STATE_NONE ? OBS_MEDIA_STATE_OPENING : state;
+	}
+
+	/* between looped files: the session is still running */
+	if (os_atomic_load_bool(&rc->waiting))
+		return paused ? OBS_MEDIA_STATE_PAUSED : OBS_MEDIA_STATE_PLAYING;
+	if (os_atomic_load_bool(&rc->loading) || os_atomic_load_bool(&rc->pending_ready))
+		return OBS_MEDIA_STATE_OPENING;
+	return OBS_MEDIA_STATE_STOPPED;
 }
 
 static bool play_button_cb(obs_properties_t *props, obs_property_t *p, void *data)
@@ -951,6 +1237,12 @@ static void *rc_create(obs_data_t *settings, obs_source_t *source)
 	rc->play_hotkey =
 		obs_hotkey_register_source(source, "MediaRandomizer.Play", T_("PlayRandom"), play_hotkey_cb, rc);
 	rc->stop_hotkey = obs_hotkey_register_source(source, "MediaRandomizer.Stop", T_("Stop"), stop_hotkey_cb, rc);
+	rc->pause_hotkey =
+		obs_hotkey_register_source(source, "MediaRandomizer.PlayPause", T_("PlayPause"), pause_hotkey_cb, rc);
+	rc->next_hotkey =
+		obs_hotkey_register_source(source, "MediaRandomizer.Next", T_("PlayNext"), next_hotkey_cb, rc);
+	rc->prev_hotkey =
+		obs_hotkey_register_source(source, "MediaRandomizer.Previous", T_("PlayPrevious"), prev_hotkey_cb, rc);
 
 	rc_update(rc, settings);
 	return rc;
@@ -972,6 +1264,8 @@ static void rc_destroy(void *data)
 	bfree(rc->gain_buf);
 	bfree(rc->folder);
 	bfree(rc->last_file);
+	bfree(rc->prev_file);
+	bfree(rc->forced_path);
 	file_list_free(&rc->played);
 	pthread_mutex_destroy(&rc->mutex);
 	bfree(rc);
@@ -1117,6 +1411,19 @@ static void rc_tick(void *data, float seconds)
 	if (os_atomic_set_bool(&rc->play_requested, false))
 		start_playing(rc, false);
 
+	if (os_atomic_set_bool(&rc->next_requested, false))
+		play_next(rc, false);
+
+	if (os_atomic_set_bool(&rc->prev_requested, false))
+		play_next(rc, true);
+
+	if (os_atomic_set_bool(&rc->restart_requested, false))
+		restart_playing(rc);
+
+	long pause_action = os_atomic_set_long(&rc->pause_action, PAUSE_NONE);
+	if (pause_action != PAUSE_NONE)
+		handle_pause_action(rc, pause_action);
+
 	if (os_atomic_set_bool(&rc->autostart_requested, false)) {
 		pthread_mutex_lock(&rc->mutex);
 		bool autostart = rc->autostart;
@@ -1136,9 +1443,10 @@ static void rc_tick(void *data, float seconds)
 
 	/* loop delay: load the next file once the wait is over */
 	if (rc->next_load_ns) {
-		if (!rc->looping)
-			rc->next_load_ns = 0;
-		else if (os_gettime_ns() >= rc->next_load_ns)
+		if (!rc->looping) {
+			set_next_load(rc, 0);
+			os_atomic_set_bool(&rc->paused, false);
+		} else if (!os_atomic_load_bool(&rc->paused) && os_gettime_ns() >= rc->next_load_ns)
 			queue_load(rc);
 	}
 
@@ -1161,22 +1469,32 @@ static void rc_tick(void *data, float seconds)
 	if (!done)
 		return;
 
+	bool played = rc->clip_played;
+	double delay_s = 0.0;
+	char extra[48] = "";
+	if (rc->looping && played) {
+		pthread_mutex_lock(&rc->mutex);
+		delay_s = rc->loop_delay_s;
+		pthread_mutex_unlock(&rc->mutex);
+		if (delay_s > 0.0)
+			snprintf(extra, sizeof(extra), ", next file in %.1f s", delay_s);
+	}
+	log_clip_end(rc, played ? LOG_INFO : LOG_WARNING, played ? "Finished" : "Could not play", extra);
+
 	stop_clip(rc);
+	obs_source_media_ended(rc->source);
 
 	if (rc->looping) {
-		rc->loop_failures = rc->clip_played ? 0 : rc->loop_failures + 1;
+		rc->loop_failures = played ? 0 : rc->loop_failures + 1;
 		if (rc->loop_failures >= MAX_LOOP_FAILURES) {
 			rc->looping = false;
 			blog(LOG_WARNING, "[Media Randomizer] Loop stopped: %d files in a row failed to play",
 			     MAX_LOOP_FAILURES);
-		} else if (rc->clip_played) {
+		} else if (played) {
 			/* wait the loop delay (if any) before loading the next file;
 			 * nothing is loaded during the wait */
-			pthread_mutex_lock(&rc->mutex);
-			double delay_s = rc->loop_delay_s;
-			pthread_mutex_unlock(&rc->mutex);
 			if (delay_s > 0.0)
-				rc->next_load_ns = os_gettime_ns() + (uint64_t)(delay_s * 1000000000.0);
+				set_next_load(rc, os_gettime_ns() + (uint64_t)(delay_s * 1000000000.0));
 			else
 				queue_load(rc);
 		} else {
@@ -1328,7 +1646,8 @@ static void rc_enum_sources(void *data, obs_source_enum_proc_t enum_callback, vo
 struct obs_source_info media_randomizer_source_info = {
 	.id = SOURCE_ID,
 	.type = OBS_SOURCE_TYPE_INPUT,
-	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE,
+	.output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW | OBS_SOURCE_DO_NOT_DUPLICATE |
+			OBS_SOURCE_CONTROLLABLE_MEDIA,
 	.icon_type = OBS_ICON_TYPE_MEDIA,
 	.get_name = rc_get_name,
 	.create = rc_create,
@@ -1343,4 +1662,13 @@ struct obs_source_info media_randomizer_source_info = {
 	.hide = rc_hide,
 	.enum_active_sources = rc_enum_sources,
 	.enum_all_sources = rc_enum_sources,
+	.media_play_pause = rc_media_play_pause,
+	.media_restart = rc_media_restart,
+	.media_stop = rc_media_stop,
+	.media_next = rc_media_next,
+	.media_previous = rc_media_previous,
+	.media_get_duration = rc_media_get_duration,
+	.media_get_time = rc_media_get_time,
+	.media_set_time = rc_media_set_time,
+	.media_get_state = rc_media_get_state,
 };

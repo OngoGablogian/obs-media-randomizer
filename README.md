@@ -7,6 +7,7 @@ An OBS Studio source plugin that plays a random video or audio file from a folde
 - Adds a **Media Randomizer** source you can put in any scene
 - Plays video and audio files. You can limit a source to video only or audio only
 - One hotkey plays a random file, and an optional second hotkey stops it
+- **Media controls:** OBS's media control bar (play/pause, stop, restart and the seek bar) works on the current file. Hotkeys and obs-websocket (Stream Deck and similar) also add pause/resume, next and previous
 - Each file plays once, then closes and its decoder is unloaded
 - The folder is rescanned on every press, so new files are picked up without restarting OBS. Hidden files (such as the `._` files macOS leaves on shared drives) are skipped
 - Optionally searches subfolders
@@ -51,6 +52,21 @@ The hotkey only plays a file while the source is visible (on screen, in the stud
 
 You can also use the **Play Random File** and **Stop Playback** buttons in the source's properties to test it.
 
+### Media controls
+
+When you select the source in the **Sources** panel, OBS shows its media control bar under the preview, with play/pause, stop, restart and a seek bar. obs-websocket media actions (used by Stream Deck and similar tools) work the same way and also include next and previous. OBS only shows next and previous buttons on its own bar for Image Slide Show sources, so for this source use the hotkeys or obs-websocket for those.
+
+| Control | What it does |
+|---|---|
+| Play / Pause | Pauses or resumes the current file. In loop mode, pausing during the delay between files holds the delay. When nothing is playing, Play starts a random file |
+| Stop | Same as **Stop Playback** |
+| Restart | Starts the current file over, or a random file if nothing is playing |
+| Next | Skips to another random file. When nothing is playing, starts one (and a loop, if loop mode is on) |
+| Previous | Plays the previous file again: the one before the current file, or the one that just finished if nothing is playing. With no earlier file, starts the current file over |
+| Seek bar | Jumps to a point in the current file |
+
+The same actions are available as hotkeys under **File → Settings → Hotkeys**: **Pause/Resume**, **Play Next File** and **Play Previous File**. Like **Play Random File**, Next and Previous only work while the source is visible.
+
 ## Settings
 
 | Setting | Default | Description |
@@ -83,14 +99,6 @@ You can also use the **Play Random File** and **Stop Playback** buttons in the s
 - Videos that match your canvas resolution (for example 1080p H.264) are the cheapest to decode. 4K, HEVC or 10-bit AV1 video costs more for no visible benefit on a 1080p canvas.
 - Turn on **Use hardware decoding** if your videos are large or high bitrate.
 - Keep files on a local drive (an SSD if possible) rather than a network share.
-
-## Building
-
-This project is based on [obs-plugintemplate](https://github.com/obsproject/obs-plugintemplate).
-
-**With GitHub Actions:** pushing to `main` builds Windows, macOS and Linux packages. You can download them from the workflow run's **Artifacts**. Pushing a version tag (for example `1.0.1`) also publishes a release with one zip per platform attached (no debug symbols or sources), named `<plugin>-<version>-<platform>.zip`.
-
-**Locally:** follow the [obs-plugintemplate build instructions](https://github.com/obsproject/obs-plugintemplate/wiki/Quick-Start-Guide) for your platform, using the presets in `CMakePresets.json`.
 
 ## License
 
