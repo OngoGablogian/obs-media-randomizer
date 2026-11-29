@@ -6,8 +6,8 @@ An OBS Studio source plugin that plays a random video or audio file from a folde
 
 - Adds a **Media Randomizer** source you can put in any scene
 - Plays video and audio files. You can limit a source to video only or audio only
-- One hotkey plays a random file, and an optional second hotkey stops it
-- **Media controls:** OBS's media control bar (play/pause, stop, restart and the seek bar) works on the current file. Hotkeys and obs-websocket (Stream Deck and similar) also add pause/resume, next and previous
+- Four hotkeys that work like a keyboard's media keys: **Play/Pause**, **Stop**, **Next File** and **Previous File**
+- **Media controls:** OBS's media control bar (play/pause, stop, restart and the seek bar) and obs-websocket media actions (Stream Deck and similar) work on the current file
 - Each file plays once, then closes and its decoder is unloaded
 - The folder is rescanned on every press, so new files are picked up without restarting OBS. Hidden files (such as the `._` files macOS leaves on shared drives) are skipped
 - Optionally searches subfolders
@@ -45,27 +45,25 @@ Restart OBS after installing.
 
 1. In the **Sources** panel, click **+** and choose **Media Randomizer**.
 2. In the properties window, set **Media Folder** to the folder with your files.
-3. Go to **File → Settings → Hotkeys**, find your source by name, and set a key for **Play Random File**. You can also set one for **Stop Playback**.
-4. Press the hotkey to play a random file.
+3. Go to **File → Settings → Hotkeys**, find your source by name, and set a key for **Play/Pause**. You can also set keys for **Stop**, **Next File** and **Previous File**.
+4. Press **Play/Pause** to play a random file. Press it again to pause, and again to resume.
 
-The hotkey only plays a file while the source is visible (on screen, in the studio mode preview, or in its properties window). If several Media Randomizer sources share the same hotkey, only the visible ones play.
+Play/Pause, Next File and Previous File only start a file while the source is visible (on screen, in the studio mode preview, or in its properties window). If several Media Randomizer sources share the same hotkey, only the visible ones start playing.
 
-You can also use the **Play Random File** and **Stop Playback** buttons in the source's properties to test it.
+You can also use the **Play/Pause**, **Stop** and **Next File** buttons in the source's properties to test it.
+
+### Hotkeys
+
+| Hotkey | What it does |
+|---|---|
+| Play/Pause | When nothing is playing, starts a random file (and a loop, if loop mode is on). Otherwise pauses or resumes the current file. In loop mode, pausing during the delay between files holds the delay |
+| Stop | Stops and unloads the current file, and ends the loop |
+| Next File | Skips to another random file. After going back with Previous File, steps forward through the same files again before picking new random ones. When nothing is playing, starts a file (and a loop, if loop mode is on) |
+| Previous File | Steps back through the files that played before, up to the last 50. If nothing is playing, it replays the file that just finished. At the oldest file, it starts that file over. Playing a new random file forgets the files you stepped back from, the same way a browser forgets pages you went back from when you open a new one. Changing the folder or file types clears the list |
 
 ### Media controls
 
-When you select the source in the **Sources** panel, OBS shows its media control bar under the preview, with play/pause, stop, restart and a seek bar. obs-websocket media actions (used by Stream Deck and similar tools) work the same way and also include next and previous. OBS only shows next and previous buttons on its own bar for Image Slide Show sources, so for this source use the hotkeys or obs-websocket for those.
-
-| Control | What it does |
-|---|---|
-| Play / Pause | Pauses or resumes the current file. In loop mode, pausing during the delay between files holds the delay. When nothing is playing, Play starts a random file |
-| Stop | Same as **Stop Playback** |
-| Restart | Starts the current file over, or a random file if nothing is playing |
-| Next | Skips to another random file. After going back with Previous, Next steps forward through the same files again before picking new random ones. When nothing is playing, starts a file (and a loop, if loop mode is on) |
-| Previous | Steps back through the files that played before, up to the last 50. If nothing is playing, it replays the file that just finished. At the oldest file, it starts that file over. Playing a new random file (with **Play Random File**, or Next at the newest file) forgets the files you stepped back from, the same way a browser forgets pages you went back from when you open a new one. Changing the folder or file types clears the list |
-| Seek bar | Jumps to a point in the current file |
-
-The same actions are available as hotkeys under **File → Settings → Hotkeys**: **Pause/Resume**, **Play Next File** and **Play Previous File**. Like **Play Random File**, Next and Previous only work while the source is visible.
+When you select the source in the **Sources** panel, OBS shows its media control bar under the preview. Its play/pause and stop buttons do the same as the hotkeys, its restart button starts the current file over (or a random file if nothing is playing), and the seek bar jumps to a point in the current file. obs-websocket media actions (used by Stream Deck and similar tools) work the same way and also include next and previous. OBS only shows next and previous buttons on its own bar for Image Slide Show sources, so for this source use the hotkeys or obs-websocket for those.
 
 ## Settings
 
@@ -75,12 +73,11 @@ The same actions are available as hotkeys under **File → Settings → Hotkeys*
 | Include subfolders | Off | Also search subfolders, up to 8 levels deep |
 | File types | Video and audio files | Which files to pick from: video and audio, video only, or audio only |
 | Repeats | Play every file once before any repeat | **Play every file once before any repeat:** shuffles through the whole folder, then starts a new round (never starting with the file that just played). **Never the same file twice in a row:** fully random except for back-to-back repeats. **Fully random:** any file can play at any time |
-| Hotkey while a file is playing starts a new one | On | When off, presses during playback are ignored. In loop mode this skips to the next file |
-| Loop random files until stopped or the scene changes | Off | Plays random files back to back. Every file plays once before any repeats, whatever the Repeats setting. Ends when you press **Stop Playback**, the source is hidden, or the scene changes |
-| Delay between looped files | 0 s | How long to wait after a file ends before the next one starts (0 to 60 seconds). Nothing is loaded during the wait, and pressing **Play Random File** skips it. Shown only while looping is on |
+| Loop random files until stopped or the scene changes | Off | Plays random files back to back. Every file plays once before any repeats, whatever the Repeats setting. Ends when you press **Stop**, the source is hidden, or the scene changes |
+| Delay between looped files | 0 s | How long to wait after a file ends before the next one starts (0 to 60 seconds). Nothing is loaded during the wait. **Next File** skips it, and **Play/Pause** pauses it. Shown only while looping is on |
 | Fade looped files in and out | On | In loop mode, each file fades in at its start and out at its end |
-| Fade single files in and out | Off | Same, for files started with the hotkey or button outside loop mode |
-| Fade duration | 500 ms | Length of each fade-in and fade-out (50–5000 ms). Video and audio fade together. Hidden while both fade toggles are off. Pressing **Stop Playback** or switching scenes still cuts immediately |
+| Fade single files in and out | Off | Same, for files played outside loop mode |
+| Fade duration | 500 ms | Length of each fade-in and fade-out (50–5000 ms). Video and audio fade together. Hidden while both fade toggles are off. Pressing **Stop** or switching scenes still cuts immediately |
 | Start playing automatically when switching to a scene with this source | Off | Starts a file (or a loop, if loop mode is on) when you switch to a scene where the source is visible |
 | Stop playback when the scene changes | On | Stops playback on any scene switch, even if the new scene also contains this source |
 | Stop playback when the source is hidden | On | Stops playback when the source is hidden or its scene goes out of view |

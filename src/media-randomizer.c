@@ -2,6 +2,8 @@
  * Media Randomizer - OBS source
  *
  * Plays a random video or audio file from a folder when a hotkey is pressed.
+ * Hotkeys: Play/Pause (starts a random file when nothing is playing), Stop,
+ * Next and Previous (through the files played so far).
  * Each file is loaded into a temporary private "ffmpeg_source" (the same
  * decoder OBS's own Media Source uses). As soon as the clip finishes, or is
  * stopped, that child source is destroyed, so no file handles, decoder
@@ -49,7 +51,6 @@
 #define S_FOLDER "folder"
 #define S_RECURSIVE "recursive"
 #define S_REPEAT_MODE "repeat_mode"
-#define S_INTERRUPT "interrupt"
 #define S_LOOP "loop"
 #define S_AUTOSTART "autostart"
 #define S_STOP_ON_SCENE "stop_on_scene_change"
@@ -100,7 +101,7 @@
 #define MIN_CLIP_AGE_NS (500ULL * 1000000ULL)    /* ignore state checks right after start */
 #define HISTORY_MAX 50                         /* how many files Previous can step back through */
 
-/* pause_action values (media controls and the pause hotkey) */
+/* pause_action values (media controls and the Play/Pause hotkey/button) */
 #define PAUSE_NONE 0
 #define PAUSE_ON 1
 #define PAUSE_OFF 2
@@ -139,7 +140,6 @@ struct media_randomizer {
 	bool recursive;
 	int repeat_mode;
 	int media_types;
-	bool interrupt;
 	bool loop;
 	bool autostart;
 	bool stop_on_scene;
@@ -208,7 +208,6 @@ struct media_randomizer {
 	enum speaker_layout speakers;
 	uint32_t samples_per_sec;
 
-	volatile bool play_requested;
 	volatile bool stop_requested;
 	volatile bool autostart_requested;
 	volatile bool next_requested;
@@ -218,7 +217,6 @@ struct media_randomizer {
 
 	obs_hotkey_id play_hotkey;
 	obs_hotkey_id stop_hotkey;
-	obs_hotkey_id pause_hotkey;
 	obs_hotkey_id next_hotkey;
 	obs_hotkey_id prev_hotkey;
 };
@@ -916,20 +914,16 @@ static void begin_loop(struct media_randomizer *rc)
 	}
 }
 
-/* Graphics thread: handle a play request (hotkey, button or auto-start).
- * no_interrupt: never replace a file that is already playing. */
-static void start_playing(struct media_randomizer *rc, bool no_interrupt)
+/* Graphics thread: start a random file (and a loop session, in loop mode)
+ * unless one is already playing. Used by Play/Pause and auto-start. */
+static void start_playing(struct media_randomizer *rc)
 {
 	if (!check_visible(rc))
 		return;
 
-	pthread_mutex_lock(&rc->mutex);
-	bool interrupt = rc->interrupt && !no_interrupt;
-	pthread_mutex_unlock(&rc->mutex);
-
 	begin_loop(rc);
 
-	if (!os_atomic_load_bool(&rc->has_clip) || interrupt)
+	if (!os_atomic_load_bool(&rc->has_clip))
 		queue_load(rc);
 }
 
@@ -958,7 +952,7 @@ static void restart_playing(struct media_randomizer *rc)
 	obs_source_t *child = get_child_ref(rc);
 	if (!child) {
 		if (is_idle(rc))
-			start_playing(rc, true);
+			start_playing(rc);
 		return;
 	}
 
@@ -1051,7 +1045,7 @@ static void handle_pause_action(struct media_randomizer *rc, long action)
 {
 	if (is_idle(rc)) {
 		if (action != PAUSE_ON)
-			start_playing(rc, true);
+			start_playing(rc);
 		return;
 	}
 
@@ -1086,13 +1080,16 @@ void media_randomizer_mark_autostart(obs_source_t *parent, obs_source_t *child, 
 /* ------------------------------------------------------------------------- */
 /* Hotkeys and buttons                                                        */
 
+/* Play/Pause: starts a random file when nothing is playing, otherwise
+ * pauses or resumes. Keeps the "MediaRandomizer.Play" ID of the 1.0
+ * "Play Random File" hotkey so existing key bindings carry over. */
 static void play_hotkey_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
 {
 	UNUSED_PARAMETER(id);
 	UNUSED_PARAMETER(hotkey);
 	struct media_randomizer *rc = data;
 	if (pressed)
-		os_atomic_set_bool(&rc->play_requested, true);
+		os_atomic_set_long(&rc->pause_action, PAUSE_TOGGLE);
 }
 
 static void stop_hotkey_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
@@ -1102,15 +1099,6 @@ static void stop_hotkey_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, b
 	struct media_randomizer *rc = data;
 	if (pressed)
 		os_atomic_set_bool(&rc->stop_requested, true);
-}
-
-static void pause_hotkey_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
-{
-	UNUSED_PARAMETER(id);
-	UNUSED_PARAMETER(hotkey);
-	struct media_randomizer *rc = data;
-	if (pressed)
-		os_atomic_set_long(&rc->pause_action, PAUSE_TOGGLE);
 }
 
 static void next_hotkey_cb(void *data, obs_hotkey_id id, obs_hotkey_t *hotkey, bool pressed)
@@ -1226,7 +1214,17 @@ static bool play_button_cb(obs_properties_t *props, obs_property_t *p, void *dat
 	UNUSED_PARAMETER(p);
 	struct media_randomizer *rc = data;
 	if (rc)
-		os_atomic_set_bool(&rc->play_requested, true);
+		os_atomic_set_long(&rc->pause_action, PAUSE_TOGGLE);
+	return false;
+}
+
+static bool next_button_cb(obs_properties_t *props, obs_property_t *p, void *data)
+{
+	UNUSED_PARAMETER(props);
+	UNUSED_PARAMETER(p);
+	struct media_randomizer *rc = data;
+	if (rc)
+		os_atomic_set_bool(&rc->next_requested, true);
 	return false;
 }
 
@@ -1267,7 +1265,6 @@ static void rc_update(void *data, obs_data_t *settings)
 	if (types != rc->media_types)
 		history_clear(rc); /* different files: start a new round */
 	rc->media_types = types;
-	rc->interrupt = obs_data_get_bool(settings, S_INTERRUPT);
 	rc->loop = obs_data_get_bool(settings, S_LOOP);
 	rc->autostart = obs_data_get_bool(settings, S_AUTOSTART);
 	rc->stop_on_scene = obs_data_get_bool(settings, S_STOP_ON_SCENE);
@@ -1316,10 +1313,8 @@ static void *rc_create(obs_data_t *settings, obs_source_t *source)
 	rc->loader = os_task_queue_create();
 
 	rc->play_hotkey =
-		obs_hotkey_register_source(source, "MediaRandomizer.Play", T_("PlayRandom"), play_hotkey_cb, rc);
+		obs_hotkey_register_source(source, "MediaRandomizer.Play", T_("PlayPause"), play_hotkey_cb, rc);
 	rc->stop_hotkey = obs_hotkey_register_source(source, "MediaRandomizer.Stop", T_("Stop"), stop_hotkey_cb, rc);
-	rc->pause_hotkey =
-		obs_hotkey_register_source(source, "MediaRandomizer.PlayPause", T_("PlayPause"), pause_hotkey_cb, rc);
 	rc->next_hotkey =
 		obs_hotkey_register_source(source, "MediaRandomizer.Next", T_("PlayNext"), next_hotkey_cb, rc);
 	rc->prev_hotkey =
@@ -1364,7 +1359,6 @@ static void rc_get_defaults(obs_data_t *settings)
 	obs_data_set_default_bool(settings, S_RECURSIVE, false);
 	obs_data_set_default_int(settings, S_REPEAT_MODE, REPEAT_SHUFFLE);
 	obs_data_set_default_int(settings, S_MEDIA_TYPES, MEDIA_ALL);
-	obs_data_set_default_bool(settings, S_INTERRUPT, true);
 	obs_data_set_default_bool(settings, S_LOOP, false);
 	obs_data_set_default_double(settings, S_LOOP_DELAY, 0.0);
 	obs_data_set_default_bool(settings, S_FADE_LOOP, true);
@@ -1424,7 +1418,6 @@ static obs_properties_t *rc_get_properties(void *data)
 	obs_property_list_add_int(repeat, T_("RepeatMode.Shuffle"), REPEAT_SHUFFLE);
 	obs_property_list_add_int(repeat, T_("RepeatMode.NotTwice"), REPEAT_NOT_TWICE);
 	obs_property_list_add_int(repeat, T_("RepeatMode.Allow"), REPEAT_ALLOW);
-	obs_properties_add_bool(props, S_INTERRUPT, T_("Interrupt"));
 	obs_property_t *loop = obs_properties_add_bool(props, S_LOOP, T_("Loop"));
 	obs_property_t *loop_delay =
 		obs_properties_add_float_slider(props, S_LOOP_DELAY, T_("LoopDelay"), 0.0, MAX_LOOP_DELAY_S, 0.5);
@@ -1455,8 +1448,9 @@ static obs_properties_t *rc_get_properties(void *data)
 	obs_properties_add_bool(props, S_HW_DECODE, T_("HardwareDecode"));
 	obs_properties_add_int(props, S_WIDTH, T_("Width"), 1, 16384, 1);
 	obs_properties_add_int(props, S_HEIGHT, T_("Height"), 1, 16384, 1);
-	obs_properties_add_button2(props, "play_now", T_("PlayRandom"), play_button_cb, data);
+	obs_properties_add_button2(props, "play_now", T_("PlayPause"), play_button_cb, data);
 	obs_properties_add_button2(props, "stop_now", T_("Stop"), stop_button_cb, data);
+	obs_properties_add_button2(props, "next_now", T_("PlayNext"), next_button_cb, data);
 
 	return props;
 }
@@ -1478,19 +1472,16 @@ static void rc_tick(void *data, float seconds)
 		pthread_mutex_unlock(&rc->mutex);
 
 		if (stop) {
-			os_atomic_set_bool(&rc->play_requested, false);
+			os_atomic_set_long(&rc->pause_action, PAUSE_NONE);
 			stop_playing(rc);
 		}
 	}
 
 	if (os_atomic_set_bool(&rc->stop_requested, false)) {
-		os_atomic_set_bool(&rc->play_requested, false);
+		os_atomic_set_long(&rc->pause_action, PAUSE_NONE);
 		os_atomic_set_bool(&rc->autostart_requested, false);
 		stop_playing(rc);
 	}
-
-	if (os_atomic_set_bool(&rc->play_requested, false))
-		start_playing(rc, false);
 
 	if (os_atomic_set_bool(&rc->next_requested, false))
 		play_next(rc, false);
@@ -1510,7 +1501,7 @@ static void rc_tick(void *data, float seconds)
 		bool autostart = rc->autostart;
 		pthread_mutex_unlock(&rc->mutex);
 		if (autostart)
-			start_playing(rc, true);
+			start_playing(rc);
 	}
 
 	/* nothing to play (empty/missing folder): end the loop instead of retrying */
