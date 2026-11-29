@@ -98,6 +98,7 @@
 #define MAX_LOOP_FAILURES 3                    /* end a loop after this many unplayable clips in a row */
 #define START_TIMEOUT_NS (10ULL * 1000000000ULL) /* give up if a clip never starts */
 #define MIN_CLIP_AGE_NS (500ULL * 1000000ULL)    /* ignore state checks right after start */
+#define HISTORY_MAX 50                         /* how many files Previous can step back through */
 
 /* pause_action values (media controls and the pause hotkey) */
 #define PAUSE_NONE 0
@@ -128,10 +129,13 @@ struct media_randomizer {
 	obs_source_t *pending_child; /* loaded by worker, protected by mutex */
 	char *pending_path;          /* protected by mutex */
 	char *last_file;             /* file playing now (or last played), protected by mutex */
-	char *prev_file;             /* file played before last_file, protected by mutex */
-	char *forced_path;           /* next load plays this file instead of a random one, protected by mutex */
-	struct file_list played;     /* clips played this loop round, protected by mutex */
-	char *folder;                /* protected by mutex */
+	struct file_list history;    /* recently played files, oldest first, protected by mutex */
+	size_t hist_pos;             /* index of last_file in history, protected by mutex */
+	char *forced_path;       /* next load plays this history entry instead of a random file, protected by mutex */
+	long forced_index;       /* its index in history, -1 = none, protected by mutex */
+	long pending_index;      /* history index of the loaded file, -1 = new file, protected by mutex */
+	struct file_list played; /* clips played this loop round, protected by mutex */
+	char *folder;            /* protected by mutex */
 	bool recursive;
 	int repeat_mode;
 	int media_types;
@@ -410,6 +414,54 @@ static char *pick_random_file(struct media_randomizer *rc, bool shuffle)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Play history (all called with the mutex held)                             */
+
+/* Records a file that started playing. index: its position if it was
+ * replayed from the history, -1 for a new file. A new file drops anything
+ * ahead of the current position (like a browser's back/forward history). */
+static void history_add(struct media_randomizer *rc, const char *path, long index)
+{
+	struct file_list *h = &rc->history;
+
+	if (index >= 0 && (size_t)index < h->num && strcmp(h->items[index], path) == 0) {
+		rc->hist_pos = (size_t)index;
+		return;
+	}
+
+	if (h->num) {
+		for (size_t i = rc->hist_pos + 1; i < h->num; i++)
+			bfree(h->items[i]);
+		h->num = rc->hist_pos + 1;
+	}
+	file_list_push(h, bstrdup(path));
+	if (h->num > HISTORY_MAX) {
+		bfree(h->items[0]);
+		memmove(h->items, h->items + 1, (h->num - 1) * sizeof(char *));
+		h->num--;
+	}
+	rc->hist_pos = h->num - 1;
+}
+
+/* Makes the next load play history entry `index`. */
+static void history_force(struct media_randomizer *rc, long index)
+{
+	bfree(rc->forced_path);
+	rc->forced_path = bstrdup(rc->history.items[index]);
+	rc->forced_index = index;
+}
+
+/* The folder or file types changed: forget the shuffle round and history. */
+static void history_clear(struct media_randomizer *rc)
+{
+	file_list_free(&rc->played);
+	file_list_free(&rc->history);
+	rc->hist_pos = 0;
+	bfree(rc->forced_path);
+	rc->forced_path = NULL;
+	rc->forced_index = -1;
+}
+
+/* ------------------------------------------------------------------------- */
 /* Child (clip) management                                                   */
 
 static obs_source_t *get_child_ref(struct media_randomizer *rc)
@@ -609,11 +661,16 @@ static void load_task(void *param)
 	long gen = rc->load_gen;
 	bool shuffle = rc->load_shuffle;
 
-	/* "previous" asks for a specific file, otherwise pick a random one */
+	/* previous/next through the history ask for a specific file,
+	 * otherwise pick a random one */
 	pthread_mutex_lock(&rc->mutex);
 	char *path = rc->forced_path;
+	long index = rc->forced_index;
 	rc->forced_path = NULL;
+	rc->forced_index = -1;
 	pthread_mutex_unlock(&rc->mutex);
+	if (!path)
+		index = -1;
 	if (!path)
 		path = pick_random_file(rc, shuffle);
 	obs_source_t *child = NULL;
@@ -648,6 +705,7 @@ static void load_task(void *param)
 		if (!cancelled) {
 			rc->pending_child = child;
 			rc->pending_path = path;
+			rc->pending_index = index;
 		}
 		pthread_mutex_unlock(&rc->mutex);
 
@@ -676,6 +734,8 @@ static void cancel_loads(struct media_randomizer *rc)
 	rc->pending_child = NULL;
 	rc->pending_path = NULL;
 	rc->forced_path = NULL;
+	rc->forced_index = -1;
+	rc->pending_index = -1;
 	pthread_mutex_unlock(&rc->mutex);
 	os_atomic_set_bool(&rc->pending_ready, false);
 
@@ -722,8 +782,9 @@ static void install_pending(struct media_randomizer *rc)
 	blog(LOG_INFO, "[Media Randomizer] Playing '%s'", path);
 
 	pthread_mutex_lock(&rc->mutex);
-	bfree(rc->prev_file);
-	rc->prev_file = rc->last_file;
+	history_add(rc, path, rc->pending_index);
+	rc->pending_index = -1;
+	bfree(rc->last_file);
 	rc->last_file = path;
 	rc->child = child;
 	pthread_mutex_unlock(&rc->mutex);
@@ -908,9 +969,25 @@ static void restart_playing(struct media_randomizer *rc)
 	log_clip_end(rc, LOG_INFO, "Restarted", NULL);
 }
 
-/* Graphics thread: skip to another file. previous: play the file that was
- * playing before this one again, if there is one. Also starts playback
- * (and a loop session, in loop mode) when nothing is playing. */
+/* Graphics thread: queue the next file. After stepping back with Previous,
+ * this moves forward through the history again; otherwise it picks a new
+ * random file. */
+static void queue_next(struct media_randomizer *rc)
+{
+	if (os_atomic_load_bool(&rc->loading))
+		return; /* a file is already loading */
+
+	pthread_mutex_lock(&rc->mutex);
+	if (rc->history.num && rc->hist_pos + 1 < rc->history.num)
+		history_force(rc, (long)rc->hist_pos + 1);
+	pthread_mutex_unlock(&rc->mutex);
+
+	queue_load(rc);
+}
+
+/* Graphics thread: skip forward (next) or step back through the files that
+ * played before (previous). Also starts playback (and a loop session, in
+ * loop mode) when nothing is playing. */
 static void play_next(struct media_randomizer *rc, bool previous)
 {
 	if (!check_visible(rc))
@@ -924,24 +1001,26 @@ static void play_next(struct media_randomizer *rc, bool previous)
 		 * files (loop delay, stopped) it is the one that just finished */
 		bool playing = os_atomic_load_bool(&rc->has_clip);
 		pthread_mutex_lock(&rc->mutex);
-		const char *src = playing ? rc->prev_file : rc->last_file;
-		char *prev = src ? bstrdup(src) : NULL;
+		long target = -1;
+		if (rc->history.num)
+			target = playing ? (long)rc->hist_pos - 1 : (long)rc->hist_pos;
+		if (target >= 0)
+			history_force(rc, target);
 		pthread_mutex_unlock(&rc->mutex);
 
-		if (!prev) {
+		if (target < 0) {
 			/* nothing before this file: start it over instead */
 			restart_playing(rc);
 			return;
 		}
 
-		pthread_mutex_lock(&rc->mutex);
-		bfree(rc->forced_path);
-		rc->forced_path = prev;
-		pthread_mutex_unlock(&rc->mutex);
+		begin_loop(rc);
+		queue_load(rc);
+		return;
 	}
 
 	begin_loop(rc);
-	queue_load(rc);
+	queue_next(rc);
 }
 
 /* Graphics thread: pause or resume the current file, or the loop delay. */
@@ -1179,14 +1258,14 @@ static void rc_update(void *data, obs_data_t *settings)
 
 	pthread_mutex_lock(&rc->mutex);
 	if (!rc->folder || strcmp(rc->folder, folder) != 0 || rc->recursive != recursive)
-		file_list_free(&rc->played); /* different clips: start a new round */
+		history_clear(rc); /* different clips: start a new round */
 	bfree(rc->folder);
 	rc->folder = bstrdup(folder);
 	rc->recursive = recursive;
 	rc->repeat_mode = (int)obs_data_get_int(settings, S_REPEAT_MODE);
 	int types = (int)obs_data_get_int(settings, S_MEDIA_TYPES);
 	if (types != rc->media_types)
-		file_list_free(&rc->played); /* different files: start a new round */
+		history_clear(rc); /* different files: start a new round */
 	rc->media_types = types;
 	rc->interrupt = obs_data_get_bool(settings, S_INTERRUPT);
 	rc->loop = obs_data_get_bool(settings, S_LOOP);
@@ -1212,6 +1291,8 @@ static void *rc_create(obs_data_t *settings, obs_source_t *source)
 	rc->source = source;
 	rc->seen_scene_gen = os_atomic_load_long(&scene_gen);
 	rc->opacity = 1.0f;
+	rc->forced_index = -1;
+	rc->pending_index = -1;
 	rc->last_gain = 1.0f;
 	rc->norm_gain = 1.0f;
 	rc->gain = GAIN_SCALE;
@@ -1264,8 +1345,8 @@ static void rc_destroy(void *data)
 	bfree(rc->gain_buf);
 	bfree(rc->folder);
 	bfree(rc->last_file);
-	bfree(rc->prev_file);
 	bfree(rc->forced_path);
+	file_list_free(&rc->history);
 	file_list_free(&rc->played);
 	pthread_mutex_destroy(&rc->mutex);
 	bfree(rc);
@@ -1447,7 +1528,7 @@ static void rc_tick(void *data, float seconds)
 			set_next_load(rc, 0);
 			os_atomic_set_bool(&rc->paused, false);
 		} else if (!os_atomic_load_bool(&rc->paused) && os_gettime_ns() >= rc->next_load_ns)
-			queue_load(rc);
+			queue_next(rc);
 	}
 
 	if (!os_atomic_load_bool(&rc->has_clip)) {
@@ -1496,7 +1577,7 @@ static void rc_tick(void *data, float seconds)
 			if (delay_s > 0.0)
 				set_next_load(rc, os_gettime_ns() + (uint64_t)(delay_s * 1000000000.0));
 			else
-				queue_load(rc);
+				queue_next(rc);
 		} else {
 			queue_load(rc); /* the file failed to play: try another right away */
 		}

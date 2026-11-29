@@ -61,8 +61,8 @@ When you select the source in the **Sources** panel, OBS shows its media control
 | Play / Pause | Pauses or resumes the current file. In loop mode, pausing during the delay between files holds the delay. When nothing is playing, Play starts a random file |
 | Stop | Same as **Stop Playback** |
 | Restart | Starts the current file over, or a random file if nothing is playing |
-| Next | Skips to another random file. When nothing is playing, starts one (and a loop, if loop mode is on) |
-| Previous | Plays the previous file again: the one before the current file, or the one that just finished if nothing is playing. With no earlier file, starts the current file over |
+| Next | Skips to another random file. After going back with Previous, Next steps forward through the same files again before picking new random ones. When nothing is playing, starts a file (and a loop, if loop mode is on) |
+| Previous | Steps back through the files that played before, up to the last 50. If nothing is playing, it replays the file that just finished. At the oldest file, it starts that file over. Playing a new random file (with **Play Random File**, or Next at the newest file) forgets the files you stepped back from, the same way a browser forgets pages you went back from when you open a new one. Changing the folder or file types clears the list |
 | Seek bar | Jumps to a point in the current file |
 
 The same actions are available as hotkeys under **File → Settings → Hotkeys**: **Pause/Resume**, **Play Next File** and **Play Previous File**. Like **Play Random File**, Next and Previous only work while the source is visible.
